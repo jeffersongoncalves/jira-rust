@@ -1,0 +1,138 @@
+![jira-rust](banners/jira-rust.png)
+
+# jira-rust
+
+[Jira Cloud](https://www.atlassian.com/software/jira) from the terminal: list, view, create, edit, move, assign, comment on and log time against issues, manage epics and sprints, and list boards, projects and releases. One native `jira` binary.
+
+```console
+> jira issue:list --project=PROJ --limit=3
++--------+------+-------------+----------+-------------------+------------+------------------+
+| Key    | Type | Status      | Priority | Summary           | Assignee   | Updated          |
++--------+------+-------------+----------+-------------------+------------+------------------+
+| PROJ-3 | Task | To Do       | Medium   | Add dark mode     | Unassigned | 2024-01-17 09:12 |
+| PROJ-2 | Bug  | In Progress | High     | Fix login bug     | John Doe   | 2024-01-16 14:00 |
+| PROJ-1 | Task | Done        | Low      | Set up CI         | Jane Smith | 2024-01-15 10:30 |
++--------+------+-------------+----------+-------------------+------------+------------------+
+```
+
+It replaces [jira-cli](https://github.com/jeffersongoncalves/jira-cli), the PHP version: same command, same options, same saved credentials, no runtime to install.
+
+## Install
+
+**Scoop**
+
+```console
+scoop bucket add jira-rust https://github.com/jeffersongoncalves/jira-rust
+scoop install jira-rust
+```
+
+**winget**
+
+```console
+winget install JeffersonGoncalves.JiraRust
+```
+
+**Cargo**
+
+```console
+cargo install jira-rust
+```
+
+**Download**: grab the archive for your machine from [Releases](https://github.com/jeffersongoncalves/jira-rust/releases) (`x86_64-pc-windows-msvc` for most PCs, `aarch64-pc-windows-msvc` for ARM) and put `jira.exe` in a folder on your `PATH`. Linux (static musl) and macOS builds are there too.
+
+Coming from jira-cli? Run `composer global remove jeffersongoncalves/jira-cli` first so the two `jira` commands don't clash. Your saved credentials keep working.
+
+## Getting started
+
+1. Create an API token at [id.atlassian.com/manage-profile/security/api-tokens](https://id.atlassian.com/manage-profile/security/api-tokens). It inherits your account's permissions.
+2. Save your credentials:
+
+```console
+jira auth:save                       # prompts for server, auth type, email and token
+jira auth:save -n --server=https://your-domain.atlassian.net --username=you@example.com --token=YOUR_TOKEN
+jira auth:show                       # masked token
+```
+
+`--auth-type=bearer` sends the token as `Authorization: Bearer` (personal access tokens); the default `basic` sends email + API token. `--project` and `--board` store a default project key and board ID.
+
+Credentials are stored in `~/.jira-cli/config.json` (`HOME`, then `USERPROFILE`), the same file the PHP version used, with `0600` permissions on Linux and macOS.
+
+## Commands
+
+Options are given as `--name=value` or `--name value`. Commands that ask a question (missing `--summary`, a confirmation, a pick list) read the answer from stdin; `-n` skips every question (confirmations answer "no", required values fail with "Required.").
+
+### Issues
+
+| Command | Description |
+|---------|-------------|
+| `issue:list` | List/search issues: `--project`, `--type`, `--status`, `--priority`, `--assignee` (`me` for yourself), `--reporter`, `--label`, `--jql` (overrides the filters), `--limit=20` |
+| `issue:view <key>` | View issue details, `--comments` to include comments |
+| `issue:create` | Create an issue: `--project`, `--type`, `--summary`, `--description` (`-` for stdin), `--description-file` (markdown, `-` for stdin), `--priority`, `--assignee`, `--label=*`, `--component=*` |
+| `issue:edit <key>` | Edit an issue: same options as `issue:create` except project/type |
+| `issue:move <key>` | Transition an issue, `--status=Done` or pick from a list |
+| `issue:assign <key> [user]` | Assign (`me`, an account ID, or nothing to unassign) |
+| `issue:delete <key>` | Delete an issue, `--force` to skip the confirmation |
+| `issue:comment <key>` | Comment: `--body` (`-` for stdin), `--file` (markdown, `-` for stdin), `--marker` (with `--file`: update the comment holding that marker instead of adding a new one) |
+| `issue:worklog <key>` | Log time (`--time=2h`, `--comment`) or list worklogs (`--list`) |
+| `issue:link <inward> <outward>` | Link two issues, `--type=Blocks` or pick from a list |
+| `issue:unlink <linkId>` | Remove an issue link |
+| `issue:clone <key>` | Duplicate an issue |
+| `issue:watch <key>` | Watch an issue |
+
+Markdown files support `#`/`##`/`###` headings, `-`/`*` bullet lists and paragraphs, converted to Atlassian Document Format.
+
+### Epics, sprints, boards, projects and releases
+
+| Command | Description |
+|---------|-------------|
+| `epic:list --project=KEY` | List epics |
+| `epic:create` | Create an epic: `--project`, `--summary`, `--description` |
+| `epic:add <epic> <issues...>` | Add issues to an epic |
+| `epic:remove <issues...>` | Remove issues from their epic |
+| `sprint:list --board=ID` | List sprints, `--state=active\|closed\|future` |
+| `sprint:add <sprint> <issues...>` | Add issues to a sprint |
+| `sprint:close <sprint>` | Close a sprint, `--force` to skip the confirmation |
+| `board:list` | List boards, `--project` to filter |
+| `project:list` | List accessible projects |
+| `release:list --project=KEY` | List project versions |
+
+### Utilities
+
+| Command | Description |
+|---------|-------------|
+| `me` | Show the authenticated user |
+| `open [key]` | Open an issue (`PROJ-123`), a project board (`PROJ`) or the site in the browser (`$BROWSER` when set) |
+| `serverinfo` | Show Jira server information |
+| `self-update` | Download the latest release and replace `jira` (`--check` only checks) |
+
+If you installed with Scoop, winget or Cargo, update through them instead of `self-update` so they keep track of the version.
+
+Commands can be abbreviated like in Symfony Console (`jira iss:vie PROJ-1`, `jira serv`).
+
+## Configuration
+
+| Variable | |
+|----------|--|
+| `BROWSER` | program `open` launches instead of the default browser |
+| `NO_COLOR` | turn colours off (`--ansi` / `--no-ansi` force them) |
+
+## Exit codes
+
+| Code | |
+|------|--|
+| 0 | success (including "No results found." and a cancelled confirmation) |
+| 1 | not authenticated, API or network error, invalid input, or a usage error |
+
+## Development
+
+```console
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release      # target/release/jira(.exe)
+```
+
+Releases: bump `version` in `Cargo.toml`, commit, then push a tag with the same version (`git tag 0.2.0 && git push origin 0.2.0`). The workflow builds every target, publishes the release with all archives, and updates the Scoop manifest.
+
+## License
+
+MIT. See [LICENSE.md](LICENSE.md).
