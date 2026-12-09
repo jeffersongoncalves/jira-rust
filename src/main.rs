@@ -1099,6 +1099,7 @@ fn open_browser(url: &str) {
             c
         }
         None if cfg!(windows) => {
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut c = Process::new("cmd");
             #[cfg(windows)]
             std::os::windows::process::CommandExt::raw_arg(

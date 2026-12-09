@@ -7,11 +7,11 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/jeffersongoncalves/jira-rust/releases/download/0.1.0/jira-rust-0.1.0-x86_64-pc-windows-msvc.zip",
-      "hash": ""
+      "hash": "a9b5849dadf46c4e70ad6adb682172d28241938f1ead120a796effaf82d8d642"
     },
     "arm64": {
       "url": "https://github.com/jeffersongoncalves/jira-rust/releases/download/0.1.0/jira-rust-0.1.0-aarch64-pc-windows-msvc.zip",
-      "hash": ""
+      "hash": "b80cb5d722ba6c27fb0e591ba906bfc4ab967dee5f9833c7a66f831f9821a2e0"
     }
   },
   "bin": "jira.exe",
