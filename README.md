@@ -35,7 +35,7 @@ winget install JeffersonGoncalves.JiraRust
 **Cargo**
 
 ```console
-cargo install jira-rust
+cargo install jeffersongoncalves-jira-rust
 ```
 
 **Download**: grab the archive for your machine from [Releases](https://github.com/jeffersongoncalves/jira-rust/releases) (`x86_64-pc-windows-msvc` for most PCs, `aarch64-pc-windows-msvc` for ARM) and put `jira.exe` in a folder on your `PATH`. Linux (static musl) and macOS builds are there too.
