@@ -75,7 +75,9 @@ fn saves_and_shows_credentials() {
     let (code, out) = jira(&home, &["auth:show"]);
     assert_eq!(code, 1);
     assert!(
-        out.contains("  ERROR  No credentials found. Run \"jira auth:save\" first."),
+        out.contains(
+            "  ERROR  No credentials found. Run \"jira auth:login\" or \"jira auth:save\" first."
+        ),
         "{out}"
     );
 
@@ -131,6 +133,261 @@ fn saves_and_shows_credentials() {
     assert!(!out.contains("test-token"), "{out}");
 }
 
+fn oauth_command(server: &Server, home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jira"));
+    command
+        .args(args)
+        .env("HOME", home)
+        .env("COLUMNS", "80")
+        .env("BROWSER", "jira-rust-test-no-browser")
+        .env("JIRA_OAUTH_AUTH_URL", server.url())
+        .env("JIRA_OAUTH_API_URL", server.url())
+        .stdin(Stdio::null());
+    command
+}
+
+fn oauth_jira(server: &Server, home: &Path, args: &[&str]) -> (i32, String) {
+    let out = oauth_command(server, home, args).output().unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+fn config(home: &Path) -> serde_json::Value {
+    let path = home.join(".jira-cli").join("config.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A home dir with an OAuth session next to an API token it must win over.
+fn oauth_home(server: &Server, test: &str, expires_at: u64) -> PathBuf {
+    let home = logged_in(server, test);
+    let mut data = config(&home);
+    data["oauth"] = json!({
+        "client_id": "id",
+        "client_secret": "s3cret",
+        "access_token": "old-access",
+        "refresh_token": "old-refresh",
+        "expires_at": expires_at,
+        "cloud_id": "cloud-1",
+        "server": "https://one.atlassian.net",
+    });
+    std::fs::write(home.join(".jira-cli").join("config.json"), data.to_string()).unwrap();
+    home
+}
+
+/// Run `auth:login`, play the browser, and return the exit code and output.
+fn login(server: &Server, home: &Path, extra: &[&str]) -> (i32, String) {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let port_arg = format!("--port={port}");
+    let mut args = vec![
+        "auth:login",
+        "-n",
+        "--client-id=id",
+        "--client-secret=s3cret",
+        &port_arg,
+    ];
+    args.extend(extra);
+    let mut child = oauth_command(server, home, &args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut url = String::new();
+    while !url.contains("/authorize?") {
+        url.clear();
+        assert!(stdout.read_line(&mut url).unwrap() > 0, "no URL printed");
+    }
+    assert!(url.contains("offline%5Faccess"), "{url}");
+    assert!(
+        url.contains(&format!(
+            "redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback"
+        )),
+        "{url}"
+    );
+    let state = url.split_once("&state=").unwrap().1;
+    let state = state.split('&').next().unwrap();
+
+    let visit = |query: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            stream,
+            "GET /callback?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(visit("code=evil&state=wrong").starts_with("HTTP/1.1 404"));
+    assert!(visit(&format!("state={state}&code=the%2Fcode")).starts_with("HTTP/1.1 200"));
+
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    (child.wait().unwrap().code().unwrap(), rest)
+}
+
+#[test]
+fn logs_in_through_the_browser_callback() {
+    let mut server = Server::new();
+    let home = logged_in(&server, "login");
+    let exchange = server
+        .mock("POST", "/oauth/token")
+        .match_body(Matcher::PartialJson(json!({
+            "grant_type": "authorization_code",
+            "client_id": "id",
+            "client_secret": "s3cret",
+            "code": "the/code",
+        })))
+        .with_body(r#"{"access_token": "acc", "refresh_token": "ref", "expires_in": 3600}"#)
+        .expect(3)
+        .create();
+    server
+        .mock("GET", "/oauth/token/accessible-resources")
+        .match_header("authorization", "Bearer acc")
+        .with_body(
+            json!([
+                {"id": "wiki", "url": "https://wiki.atlassian.net", "scopes": ["read:confluence-content.all"]},
+                {"id": "cloud-1", "url": "https://one.atlassian.net", "scopes": ["read:jira-work"]},
+                {"id": "cloud-2", "url": "https://two.atlassian.net", "scopes": ["read:jira-work"]},
+            ])
+            .to_string(),
+        )
+        .expect(3)
+        .create();
+
+    let (code, out) = login(&server, &home, &[]);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains(
+            "Pick a site with --server: https://one.atlassian.net, https://two.atlassian.net"
+        ),
+        "{out}"
+    );
+    let (code, out) = login(&server, &home, &["--server=https://wiki.atlassian.net"]);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("no access to https://wiki.atlassian.net"),
+        "{out}"
+    );
+    assert!(config(&home).get("oauth").is_none());
+
+    let (code, out) = login(&server, &home, &["--server=https://two.atlassian.net/"]);
+    assert_eq!(code, 0, "{out}");
+    exchange.assert();
+    let saved = config(&home);
+    assert_eq!(saved["oauth"]["cloud_id"], "cloud-2");
+    assert_eq!(saved["oauth"]["refresh_token"], "ref");
+    assert_eq!(saved["api_token"], "test-token");
+
+    let (code, out) = oauth_jira(&server, &home, &["auth:show"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("https://two.atlassian.net"), "{out}");
+    assert!(!out.contains("s3cret"), "{out}");
+}
+
+#[test]
+fn refreshes_an_expired_session_once_and_calls_the_gateway() {
+    let mut server = Server::new();
+    let home = oauth_home(&server, "refresh", 0);
+    let refresh = server
+        .mock("POST", "/oauth/token")
+        .match_body(Matcher::PartialJson(json!({
+            "grant_type": "refresh_token",
+            "client_id": "id",
+            "client_secret": "s3cret",
+            "refresh_token": "old-refresh",
+        })))
+        .with_body(
+            r#"{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}"#,
+        )
+        .expect(1)
+        .create();
+    let me = server
+        .mock("GET", "/ex/jira/cloud-1/rest/api/3/myself")
+        .match_header("authorization", "Bearer new-access")
+        .with_body(fixture("user"))
+        .expect(2)
+        .create();
+    for _ in 0..2 {
+        let (code, out) = oauth_jira(&server, &home, &["me"]);
+        assert_eq!(code, 0, "{out}");
+    }
+    refresh.assert();
+    me.assert();
+    assert_eq!(config(&home)["oauth"]["refresh_token"], "new-refresh");
+
+    let (code, out) = oauth_jira(&server, &home, &["open", "PROJ-1"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Opening https://one.atlassian.net/browse/PROJ-1"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_refresh_does_not_bring_back_a_replaced_login() {
+    let mut server = Server::new();
+    let home = oauth_home(&server, "replaced", 0);
+    let path = home.join(".jira-cli").join("config.json");
+    let replaced = json!({"server": "https://x.atlassian.net", "username": "u", "api_token": "t"});
+    let saved = replaced.to_string();
+    // An auth:save lands while the refresh is in flight.
+    server
+        .mock("POST", "/oauth/token")
+        .with_body_from_request(move |_| {
+            std::fs::write(&path, &saved).unwrap();
+            r#"{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}"#
+                .into()
+        })
+        .create();
+    server
+        .mock("GET", "/ex/jira/cloud-1/rest/api/3/myself")
+        .match_header("authorization", "Bearer new-access")
+        .with_body(fixture("user"))
+        .create();
+    let (code, out) = oauth_jira(&server, &home, &["me"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(config(&home), replaced);
+}
+
+#[test]
+fn explains_a_dead_session_and_a_missing_scope() {
+    let mut server = Server::new();
+    server
+        .mock("POST", "/oauth/token")
+        .with_status(403)
+        .with_body(r#"{"error": "invalid_grant", "error_description": "Unknown or invalid refresh token."}"#)
+        .create();
+    server
+        .mock("GET", "/ex/jira/cloud-1/rest/api/3/myself")
+        .with_status(401)
+        .with_body(r#"{"code": 401, "message": "Unauthorized; scope does not match"}"#)
+        .create();
+
+    let home = oauth_home(&server, "dead", 0);
+    let (code, out) = oauth_jira(&server, &home, &["me"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("Unknown or invalid refresh token."), "{out}");
+    assert!(out.contains("run \"jira auth:login\" again"), "{out}");
+    assert_eq!(config(&home)["oauth"]["refresh_token"], "old-refresh");
+
+    let home = oauth_home(&server, "scope", u32::MAX.into());
+    let (code, out) = oauth_jira(&server, &home, &["me"]);
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("HTTP 401: Unauthorized; scope does not match"),
+        "{out}"
+    );
+}
+
 #[test]
 fn needs_credentials_for_api_commands() {
     let home = home("unauth");
@@ -138,7 +395,9 @@ fn needs_credentials_for_api_commands() {
         let (code, out) = jira(&home, args);
         assert_eq!(code, 1);
         assert!(
-            out.contains("  ERROR  Not authenticated. Run \"jira auth:save\" first."),
+            out.contains(
+                "  ERROR  Not authenticated. Run \"jira auth:login\" or \"jira auth:save\" first."
+            ),
             "{out}"
         );
     }
