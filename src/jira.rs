@@ -4,13 +4,64 @@
 use crate::oauth::Session;
 use crate::{get, text};
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// The profile kept at the top level of the config file, where the PHP version
+/// had its only login. The others live under `profiles`.
+pub const DEFAULT_PROFILE: &str = "default";
+
+static PROFILE: OnceLock<String> = OnceLock::new();
+
+/// Fix the profile of this run: `--profile`, else `JIRA_PROFILE`, else the one
+/// from `auth:use`. Only once, so an `auth:use` in another terminal cannot
+/// redirect a running command.
+pub fn select_profile(option: Option<String>) -> Result<(), String> {
+    let name = option
+        .or_else(|| std::env::var("JIRA_PROFILE").ok())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(active_profile);
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "Invalid profile name \"{name}\". Use letters, digits, \"-\", \"_\" and \".\"."
+        ));
+    }
+    let _ = PROFILE.set(name);
+    Ok(())
+}
+
+pub fn profile() -> &'static str {
+    PROFILE.get().map_or(DEFAULT_PROFILE, String::as_str)
+}
+
+/// The profile `auth:use` picked.
+pub fn active_profile() -> String {
+    read_config()
+        .and_then(|c| Some(c.get("active_profile")?.as_str()?.to_string()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| DEFAULT_PROFILE.into())
+}
 
 /// Message shown when a command needs credentials and none are saved.
-pub const NOT_AUTHENTICATED: &str =
-    "Not authenticated. Run \"jira auth:login\" or \"jira auth:save\" first.";
+pub fn not_authenticated() -> String {
+    match profile() {
+        DEFAULT_PROFILE => {
+            "Not authenticated. Run \"jira auth:login\" or \"jira auth:save\" first.".into()
+        }
+        name => no_such_profile(name),
+    }
+}
+
+pub fn no_such_profile(name: &str) -> String {
+    format!(
+        "Profile \"{name}\" has no saved login. See \"jira auth:list\", or run \"jira auth:login --profile={name}\"."
+    )
+}
 
 const REST_API: &str = "/rest/api/3/";
 const AGILE_API: &str = "/rest/agile/1.0/";
@@ -43,19 +94,111 @@ fn read_config() -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(config_path()).ok()?).ok()
 }
 
-pub fn load_session() -> Option<Session> {
-    Session::from_json(read_config()?.get("oauth")?)
+/// What the config file holds for a profile.
+fn entry<'a>(config: &'a Value, name: &str) -> Option<&'a Value> {
+    match name {
+        DEFAULT_PROFILE => Some(config),
+        _ => config.get("profiles")?.get(name),
+    }
 }
 
-/// Save an `auth:login` session next to whatever else is in the file.
-pub fn save_session(session: &Session) -> Result<(), String> {
-    let mut data = match read_config() {
-        Some(Value::Object(data)) => data,
+/// The object under `key`, created when missing.
+fn object<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    let slot = parent.entry(key).or_insert(Value::Null);
+    if !slot.is_object() {
+        *slot = json!({});
+    }
+    slot.as_object_mut().expect("just made an object")
+}
+
+/// Replace all a profile holds; None removes it.
+fn replace_entry(config: &mut Map<String, Value>, name: &str, fields: Option<Map<String, Value>>) {
+    match (name, fields) {
+        (DEFAULT_PROFILE, fields) => {
+            let old = std::mem::replace(config, fields.unwrap_or_default());
+            let shared = ["active_profile", "profiles"];
+            config.extend(
+                old.into_iter()
+                    .filter(|(k, _)| shared.contains(&k.as_str())),
+            );
+        }
+        (_, Some(fields)) => {
+            object(config, "profiles").insert(name.into(), Value::Object(fields));
+        }
+        (_, None) => {
+            object(config, "profiles").shift_remove(name);
+        }
+    }
+}
+
+/// Read, change and write the config file. A file that is there but unreadable
+/// is an error, not an empty one: it may hold every other profile.
+fn update_config(change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
+    let path = config_path();
+    let mut config = match std::fs::read_to_string(&path) {
+        Ok(json) if !json.trim().is_empty() => match serde_json::from_str(&json) {
+            Ok(Value::Object(config)) => config,
+            // PHP writes an empty config as `[]`.
+            Ok(Value::Array(items)) if items.is_empty() => Map::new(),
+            _ => {
+                return Err(format!(
+                    "{} is not valid. Fix or delete it first.",
+                    path.display()
+                ));
+            }
+        },
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("Could not read {}: {e}", path.display()));
+        }
         _ => Map::new(),
     };
-    data.insert("oauth".into(), session.to_json());
-    write_config(&Value::Object(data))
-        .map_err(|e| format!("Could not write {}: {e}", config_path().display()))
+    change(&mut config);
+    write_config(&Value::Object(config))
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
+pub fn load_session() -> Option<Session> {
+    Session::from_json(entry(&read_config()?, profile())?.get("oauth")?)
+}
+
+/// Save an `auth:login` session next to whatever else the profile holds.
+pub fn save_session(session: &Session) -> Result<(), String> {
+    update_config(|config| {
+        let fields = match profile() {
+            DEFAULT_PROFILE => config,
+            name => object(object(config, "profiles"), name),
+        };
+        fields.insert("oauth".into(), session.to_json());
+    })
+}
+
+/// Every profile with a usable login, the default one first.
+pub fn profiles() -> Vec<(String, Credentials)> {
+    let Some(config) = read_config() else {
+        return Vec::new();
+    };
+    let named = config.get("profiles").and_then(Value::as_object);
+    std::iter::once((DEFAULT_PROFILE, &config))
+        .chain(named.into_iter().flatten().map(|(k, v)| (k.as_str(), v)))
+        .filter_map(|(name, data)| Some((name.to_string(), Credentials::from_json(data)?)))
+        .collect()
+}
+
+pub fn activate_profile(name: &str) -> Result<(), String> {
+    update_config(|config| {
+        config.insert("active_profile".into(), name.into());
+    })
+}
+
+/// Forget a profile's login; the default one takes over if it was active.
+pub fn remove_profile(name: &str) -> Result<(), String> {
+    let was_active = active_profile() == name;
+    update_config(|config| {
+        replace_entry(config, name, None);
+        if was_active {
+            config.shift_remove("active_profile");
+        }
+    })
 }
 
 fn write_config(data: &Value) -> std::io::Result<()> {
@@ -96,14 +239,17 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// The saved credentials; None when the file is missing, malformed or
+    /// The profile's credentials; None when the file is missing, malformed or
     /// lacks both a session and the server, username or token.
     pub fn load() -> Option<Self> {
-        let data = read_config()?;
+        Self::from_json(entry(&read_config()?, profile())?)
+    }
+
+    fn from_json(data: &Value) -> Option<Self> {
         if !(data.is_object() || data.is_array()) {
             return None;
         }
-        let field = |k: &str| get(&data, k).map(text);
+        let field = |k: &str| get(data, k).map(text);
         let oauth = data.get("oauth").and_then(Session::from_json);
         let credentials = Self {
             server: match &oauth {
@@ -125,19 +271,23 @@ impl Credentials {
     }
 
     pub fn auth_type(&self) -> &'static str {
-        if self.bearer { "bearer" } else { "basic" }
+        match (&self.oauth, self.bearer) {
+            (Some(_), _) => "oauth",
+            (None, true) => "bearer",
+            (None, false) => "basic",
+        }
     }
 
-    /// Save the API token, replacing any `auth:login` session.
-    pub fn save(&self) -> std::io::Result<()> {
-        write_config(&json!({
-            "server": self.server,
-            "username": self.username,
-            "api_token": self.api_token,
-            "auth_type": self.auth_type(),
-            "project": self.project,
-            "board_id": self.board_id,
-        }))
+    /// Save the API token, replacing the profile's `auth:login` session.
+    pub fn save(&self) -> Result<(), String> {
+        let mut fields = Map::new();
+        fields.insert("server".into(), json!(self.server));
+        fields.insert("username".into(), json!(self.username));
+        fields.insert("api_token".into(), json!(self.api_token));
+        fields.insert("auth_type".into(), json!(self.auth_type()));
+        fields.insert("project".into(), json!(self.project));
+        fields.insert("board_id".into(), json!(self.board_id));
+        update_config(|config| replace_entry(config, profile(), Some(fields)))
     }
 }
 
@@ -180,13 +330,17 @@ pub struct Client {
     root: String,
     agent: ureq::Agent,
     auth: Auth,
+    /// With several profiles, where the first write goes; shown once.
+    destination: Cell<Option<String>>,
 }
 
 type Query<'a> = [(&'a str, String)];
 
 impl Client {
     pub fn new() -> Result<Self, String> {
-        let credentials = Credentials::load().ok_or(NOT_AUTHENTICATED)?;
+        let credentials = Credentials::load().ok_or_else(not_authenticated)?;
+        let destination =
+            (profiles().len() > 1).then(|| format!("  [{}] {}", profile(), credentials.server));
         let (root, auth) = if let Some(session) = credentials.oauth {
             (
                 session.api_root(),
@@ -208,6 +362,7 @@ impl Client {
             root,
             agent: config.into(),
             auth,
+            destination: Cell::new(destination),
         })
     }
 
@@ -240,6 +395,12 @@ impl Client {
     ) -> Result<Value, String> {
         let url = format!("{}{path}", self.root);
         let auth = self.authorization()?;
+        if method != "GET" {
+            // On stderr: stdout is for the command's own output.
+            if let Some(destination) = self.destination.take() {
+                eprintln!("{destination}");
+            }
+        }
         let body = body.map(Value::to_string).unwrap_or_default();
         let response = match method {
             "POST" => Self::prepare(self.agent.post(&url), &auth, query).send(body),

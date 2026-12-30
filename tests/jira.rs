@@ -42,6 +42,7 @@ fn jira_stdin(home: &Path, args: &[&str], stdin: &str) -> (i32, String) {
         .env("HOME", home)
         .env("COLUMNS", "80")
         .env("BROWSER", "jira-rust-test-no-browser")
+        .env_remove("JIRA_PROFILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -142,6 +143,7 @@ fn oauth_command(server: &Server, home: &Path, args: &[&str]) -> Command {
         .env("BROWSER", "jira-rust-test-no-browser")
         .env("JIRA_OAUTH_AUTH_URL", server.url())
         .env("JIRA_OAUTH_API_URL", server.url())
+        .env_remove("JIRA_PROFILE")
         .stdin(Stdio::null());
     command
 }
@@ -386,6 +388,173 @@ fn explains_a_dead_session_and_a_missing_scope() {
         out.contains("HTTP 401: Unauthorized; scope does not match"),
         "{out}"
     );
+}
+
+fn save_token(server: &Server, home: &Path, token: &str, profile: &[&str]) -> String {
+    let server_arg = format!("--server={}", server.url());
+    let token_arg = format!("--token={token}");
+    let mut args = vec!["auth:save", "-n", &server_arg, "--auth-type=bearer"];
+    args.extend(["--username=u", &token_arg]);
+    args.extend(profile);
+    let (code, out) = jira(home, &args);
+    assert_eq!(code, 0, "{out}");
+    out
+}
+
+#[test]
+fn switches_between_profiles() {
+    let mut server = Server::new();
+    let home = home("profiles");
+    let mut me = |token: &str| {
+        server
+            .mock("GET", "/rest/api/3/myself")
+            .match_header("authorization", format!("Bearer {token}").as_str())
+            .with_body(json!({"displayName": format!("user {token}")}).to_string())
+            .create()
+    };
+    let _mocks = [me("one"), me("two"), me("three")];
+    let who = |args: &[&str], env: Option<&str>| {
+        let mut command = oauth_command(&server, &home, args);
+        if let Some(profile) = env {
+            command.env("JIRA_PROFILE", profile);
+        }
+        String::from_utf8_lossy(&command.output().unwrap().stdout).into_owned()
+    };
+
+    // The first login becomes the active one, whatever its name.
+    save_token(&server, &home, "one", &["--profile=one"]);
+    assert!(who(&["me"], None).contains("user one"));
+    let out = save_token(&server, &home, "two", &["--profile=two"]);
+    assert!(
+        out.contains("Profile one stays active. Switch with \"jira auth:use two\""),
+        "{out}"
+    );
+    save_token(&server, &home, "three", &["--profile=default"]);
+    assert_eq!(config(&home)["api_token"], "three");
+
+    // --profile, then JIRA_PROFILE, then auth:use.
+    assert!(who(&["me"], None).contains("user one"));
+    assert!(who(&["me"], Some("two")).contains("user two"));
+    assert!(who(&["me", "--profile=default"], Some("two")).contains("user three"));
+    let (code, out) = jira(&home, &["auth:use", "two"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(who(&["me"], None).contains("user two"));
+    let out = who(&["auth:list"], None);
+    assert!(out.contains("|   | default | "), "{out}");
+    assert!(out.contains("| * | two     | "), "{out}");
+    assert!(!out.contains("three"), "{out}");
+
+    for args in [
+        &["auth:use", "nope"][..],
+        &["auth:remove", "nope"],
+        &["me", "--profile=nope"],
+        &["open", "--profile=nope"],
+        &["auth:show", "--profile=nope"],
+    ] {
+        let (code, out) = jira(&home, args);
+        assert_eq!(code, 1);
+        assert!(
+            out.contains("Profile \"nope\" has no saved login."),
+            "{out}"
+        );
+    }
+    let (code, out) = jira(&home, &["me", "--profile=a b"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("Invalid profile name"), "{out}");
+
+    // Removing needs a yes, and hands over to the default profile.
+    let (_, out) = jira(&home, &["auth:remove", "two", "-n"]);
+    assert!(out.contains("Cancelled."), "{out}");
+    let (code, out) = jira(&home, &["auth:remove", "two", "--force"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(who(&["me"], None).contains("user three"));
+    let (code, _) = jira(&home, &["auth:remove", "default", "--force"]);
+    assert_eq!(code, 0);
+    let saved = config(&home);
+    assert!(saved.get("api_token").is_none());
+    assert_eq!(saved["profiles"]["one"]["api_token"], "one");
+    assert!(saved["profiles"].get("two").is_none());
+}
+
+#[test]
+fn says_where_a_write_goes_when_there_are_several_profiles() {
+    let mut server = Server::new();
+    let home = home("destination");
+    server
+        .mock("DELETE", "/rest/api/3/issue/PROJ-1")
+        .with_status(204)
+        .create();
+    server
+        .mock("GET", "/rest/api/3/myself")
+        .with_body("{}")
+        .create();
+    let stderr = |args: &[&str]| {
+        let out = oauth_command(&server, &home, args).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let delete = ["issue:delete", "PROJ-1", "--force"];
+    save_token(&server, &home, "one", &[]);
+    assert_eq!(stderr(&delete), "");
+    save_token(&server, &home, "two", &["--profile=two"]);
+    assert_eq!(
+        stderr(&delete).trim_end(),
+        format!("  [default] {}", server.url())
+    );
+    assert_eq!(stderr(&["me"]), "");
+}
+
+#[test]
+fn a_refresh_stays_in_its_own_profile() {
+    let mut server = Server::new();
+    let home = oauth_home(&server, "profile-refresh", u32::MAX.into());
+    let mut data = config(&home);
+    let mut oauth = data["oauth"].clone();
+    oauth["expires_at"] = json!(0);
+    oauth["refresh_token"] = json!("other-refresh");
+    oauth["cloud_id"] = json!("cloud-2");
+    data["profiles"] = json!({"other": {"oauth": oauth}});
+    std::fs::write(home.join(".jira-cli").join("config.json"), data.to_string()).unwrap();
+    server
+        .mock("POST", "/oauth/token")
+        .match_body(Matcher::PartialJson(
+            json!({"refresh_token": "other-refresh"}),
+        ))
+        .with_body(
+            r#"{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}"#,
+        )
+        .create();
+    server
+        .mock("GET", "/ex/jira/cloud-2/rest/api/3/myself")
+        .match_header("authorization", "Bearer new-access")
+        .with_body(fixture("user"))
+        .create();
+    let (code, out) = oauth_jira(&server, &home, &["me", "--profile=other"]);
+    assert_eq!(code, 0, "{out}");
+    let saved = config(&home);
+    assert_eq!(
+        saved["profiles"]["other"]["oauth"]["refresh_token"],
+        "new-refresh"
+    );
+    assert_eq!(saved["oauth"], data["oauth"]);
+    assert_eq!(saved["api_token"], "test-token");
+}
+
+#[test]
+fn does_not_overwrite_a_broken_config() {
+    let server = Server::new();
+    let home = home("broken");
+    std::fs::create_dir_all(home.join(".jira-cli")).unwrap();
+    let path = home.join(".jira-cli").join("config.json");
+    std::fs::write(&path, "{\"profiles\": ").unwrap();
+    let server_arg = format!("--server={}", server.url());
+    let (code, out) = jira(
+        &home,
+        &["auth:save", "-n", &server_arg, "--username=u", "--token=t"],
+    );
+    assert_eq!(code, 1);
+    assert!(out.contains("Fix or delete it first."), "{out}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"profiles\": ");
 }
 
 #[test]

@@ -85,6 +85,25 @@ jira auth:show                       # masked token
 
 `--auth-type=bearer` sends the token as `Authorization: Bearer` (personal access tokens); the default `basic` sends email + API token. `--project` and `--board` store a default project key and board ID.
 
+### Several accounts or sites
+
+Save each login under a profile name. Both `auth:login` and `auth:save` take `--profile`:
+
+```console
+jira auth:login --profile=work
+jira auth:login --profile=client     # another account or site
+jira auth:list                       # * marks the one in use
+jira auth:use client                 # switch
+jira issue:list --profile=work --project=PROJ   # only for this command
+jira auth:remove client              # delete the saved login
+```
+
+`--profile` wins over the `JIRA_PROFILE` environment variable, which wins over `auth:use`. A login saved without `--profile` goes to the profile in use, `default` at first. With several profiles, commands that change something in Jira print the profile and site they write to on stderr.
+
+An OAuth app is private to the account that created it. To log in with another account, turn on **Distribution > Enable sharing** in the app, or create one in that account.
+
+### Where it is saved
+
 Credentials (API token or OAuth session) are stored unencrypted in `~/.jira-cli/config.json` (`HOME`, then `USERPROFILE`), the same file the PHP version used, with `0600` permissions on Linux and macOS.
 
 ## Commands
@@ -143,6 +162,7 @@ Commands can be abbreviated like in Symfony Console (`jira iss:vie PROJ-1`, `jir
 
 | Variable | |
 |----------|--|
+| `JIRA_PROFILE` | saved login to use, see [Several accounts or sites](#several-accounts-or-sites) |
 | `BROWSER` | program `open` launches instead of the default browser |
 | `NO_COLOR` | turn colours off (`--ansi` / `--no-ansi` force them) |
 

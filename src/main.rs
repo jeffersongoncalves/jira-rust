@@ -29,6 +29,9 @@ struct Cli {
     /// Disable ANSI output
     #[arg(long, global = true, hide = true)]
     no_ansi: bool,
+    /// Saved login to use (default: $JIRA_PROFILE, else the one from auth:use)
+    #[arg(long, global = true, value_name = "NAME")]
+    profile: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -48,6 +51,24 @@ enum Command {
     },
     /// Show Jira server information
     Serverinfo,
+    /// List the saved logins
+    #[command(name = "auth:list")]
+    AuthList,
+    /// Choose the login commands use by default
+    #[command(name = "auth:use")]
+    AuthUse {
+        /// Profile name (see auth:list)
+        name: String,
+    },
+    /// Delete a saved login from this computer
+    #[command(name = "auth:remove")]
+    AuthRemove {
+        /// Profile name (see auth:list)
+        name: String,
+        /// Skip confirmation
+        #[arg(long)]
+        force: bool,
+    },
     /// Log in through the browser with your own Atlassian OAuth 2.0 app
     #[command(name = "auth:login")]
     AuthLogin {
@@ -389,7 +410,7 @@ fn main() -> ExitCode {
     let prompt = Prompt {
         interactive: !cli.no_interaction,
     };
-    match run(&out, &prompt, command) {
+    match jira::select_profile(cli.profile).and_then(|()| run(&out, &prompt, command)) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
@@ -435,6 +456,43 @@ fn run(out: &Out, prompt: &Prompt, command: Command) -> Outcome {
             out.table(&["Field", "Value"], &rows);
             Ok(true)
         }
+        Command::AuthList => {
+            let rows: Vec<_> = jira::profiles()
+                .iter()
+                .map(|(name, c)| {
+                    let mark = if name == jira::profile() { "*" } else { "" };
+                    row(&[mark, name, &c.server, c.auth_type()])
+                })
+                .collect();
+            render_table(out, &["", "Profile", "Server", "Auth Type"], &rows);
+            Ok(true)
+        }
+        Command::AuthUse { name } => {
+            if !jira::profiles().iter().any(|(n, _)| *n == name) {
+                return Err(jira::no_such_profile(&name));
+            }
+            jira::activate_profile(&name)?;
+            out.info(&format!("Now using profile {name}"));
+            if let Some(other) = std::env::var("JIRA_PROFILE")
+                .ok()
+                .filter(|p| !p.is_empty() && *p != name)
+            {
+                out.info(&format!("JIRA_PROFILE={other} still wins in this terminal"));
+            }
+            Ok(true)
+        }
+        Command::AuthRemove { name, force } => {
+            if !jira::profiles().iter().any(|(n, _)| *n == name) {
+                return Err(jira::no_such_profile(&name));
+            }
+            if !force && !prompt.confirm(&format!("Delete the saved login {name}?"), false) {
+                out.info("Cancelled.");
+                return Ok(true);
+            }
+            jira::remove_profile(&name)?;
+            out.info(&format!("Profile {name} deleted"));
+            Ok(true)
+        }
         Command::AuthLogin {
             client_id,
             client_secret,
@@ -464,17 +522,22 @@ fn run(out: &Out, prompt: &Prompt, command: Command) -> Outcome {
         ),
         Command::AuthShow => {
             let Some(c) = Credentials::load() else {
-                out.error(
-                    "No credentials found. Run \"jira auth:login\" or \"jira auth:save\" first.",
-                );
+                out.error(&match jira::profile() {
+                    jira::DEFAULT_PROFILE => {
+                        "No credentials found. Run \"jira auth:login\" or \"jira auth:save\" first."
+                            .into()
+                    }
+                    name => jira::no_such_profile(name),
+                });
                 return Ok(false);
             };
             if let Some(session) = &c.oauth {
                 out.table(
                     &["Key", "Value"],
                     &[
+                        row(&["Profile", jira::profile()]),
                         row(&["Server", &c.server]),
-                        row(&["Auth Type", "oauth"]),
+                        row(&["Auth Type", c.auth_type()]),
                         row(&["Client ID", &session.app.client_id]),
                     ],
                 );
@@ -491,6 +554,7 @@ fn run(out: &Out, prompt: &Prompt, command: Command) -> Outcome {
             out.table(
                 &["Key", "Value"],
                 &[
+                    row(&["Profile", jira::profile()]),
                     row(&["Server", &c.server]),
                     row(&["Username", &c.username]),
                     row(&["API Token", &masked]),
@@ -1123,7 +1187,23 @@ fn auth_login(
         "Logged in to {wanted}. Session saved to {}",
         jira::config_path().display()
     ));
+    after_login(out)?;
     Ok(true)
+}
+
+/// A first login becomes the active profile; a later one says how to switch.
+fn after_login(out: &Out) -> Result<(), String> {
+    let (name, active) = (jira::profile(), jira::active_profile());
+    if name == active {
+        return Ok(());
+    }
+    if jira::profiles().iter().any(|(n, _)| *n == active) {
+        out.info(&format!(
+            "Profile {active} stays active. Switch with \"jira auth:use {name}\", or pass --profile={name}"
+        ));
+        return Ok(());
+    }
+    jira::activate_profile(name)
 }
 
 fn auth_save(out: &Out, prompt: &Prompt, options: [Option<String>; 6]) -> Outcome {
@@ -1172,10 +1252,9 @@ fn auth_save(out: &Out, prompt: &Prompt, options: [Option<String>; 6]) -> Outcom
         oauth: None,
     };
     let path = jira::config_path().display().to_string();
-    credentials
-        .save()
-        .map_err(|e| format!("Could not write {path}: {e}"))?;
+    credentials.save()?;
     out.info(&format!("Credentials saved to {path}"));
+    after_login(out)?;
     Ok(true)
 }
 
@@ -1195,7 +1274,7 @@ fn is_url(value: &str) -> bool {
 
 fn open(out: &Out, key: Option<String>) -> Outcome {
     let Some(credentials) = Credentials::load() else {
-        out.error(jira::NOT_AUTHENTICATED);
+        out.error(&jira::not_authenticated());
         return Ok(false);
     };
     let base = credentials.server.trim_end_matches('/');
