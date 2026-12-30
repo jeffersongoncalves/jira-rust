@@ -147,6 +147,10 @@ pub fn error_message(status: u16, body: &Value) -> String {
     if status == 401 || status == 403 {
         return format!("Authentication failed (HTTP {status}). Check your credentials.");
     }
+    error_details(body).unwrap_or_else(|| format!("HTTP {status}"))
+}
+
+fn error_details(body: &Value) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(Value::Array(messages)) = body.get("errorMessages") {
         parts.extend(messages.iter().map(text));
@@ -157,12 +161,12 @@ pub fn error_message(status: u16, body: &Value) -> String {
         _ => {}
     }
     if !parts.is_empty() {
-        return parts.join("; ");
+        return Some(parts.join("; "));
     }
     body.get("message")
         .and_then(Value::as_str)
         .filter(|m| !m.is_empty())
-        .map_or_else(|| format!("HTTP {status}"), str::to_string)
+        .map(str::to_string)
 }
 
 enum Auth {
@@ -294,10 +298,7 @@ fn host_root(server: &str) -> String {
 /// A missing scope and a dead session both come back as 401, so keep what
 /// Atlassian said.
 fn oauth_error(status: u16, body: &Value) -> String {
-    let said = body
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|m| !m.is_empty())
+    let said = error_details(body)
         .map(|m| format!(": {m}"))
         .unwrap_or_default();
     format!(
@@ -479,6 +480,13 @@ mod tests {
             "a; b"
         );
         assert_eq!(error_message(500, &json!({"message": "m"})), "m");
+        assert!(
+            oauth_error(
+                403,
+                &json!({"errorMessages": ["No permission"], "errors": {}})
+            )
+            .contains("(HTTP 403: No permission)")
+        );
         assert_eq!(error_message(404, &json!({})), "HTTP 404");
         assert_eq!(
             error_message(401, &json!({})),
