@@ -1,17 +1,17 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Jira Cloud from the terminal: issues, epics, sprints, boards, projects and releases.",
   "homepage": "https://github.com/jeffersongoncalves/jira-rust",
   "license": "MIT",
   "notes": "Installs as `jira`. Run `composer global remove jeffersongoncalves/jira-cli` first if you have the PHP version.",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/jeffersongoncalves/jira-rust/releases/download/0.2.0/jira-rust-0.2.0-x86_64-pc-windows-msvc.zip",
-      "hash": "ede033492525555a8f8bb0f3bcb484d1e17cef1756747cc0443e1aad31214389"
+      "url": "https://github.com/jeffersongoncalves/jira-rust/releases/download/0.3.0/jira-rust-0.3.0-x86_64-pc-windows-msvc.zip",
+      "hash": "817b9838f0b6df6c40191a1cdd8aa36649d7b9fb2a2ea188e54b407fcbec75ba"
     },
     "arm64": {
-      "url": "https://github.com/jeffersongoncalves/jira-rust/releases/download/0.2.0/jira-rust-0.2.0-aarch64-pc-windows-msvc.zip",
-      "hash": "85e9f96b00c3acd4f3eefe7d682c6438cff31ddad6349fc85c422fff7aeaadbc"
+      "url": "https://github.com/jeffersongoncalves/jira-rust/releases/download/0.3.0/jira-rust-0.3.0-aarch64-pc-windows-msvc.zip",
+      "hash": "66274978449c550c95c220789b09513a1bfbb196528cecbab4b1b598a9d9669e"
     }
   },
   "bin": "jira.exe",
