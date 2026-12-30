@@ -461,6 +461,9 @@ fn switches_between_profiles() {
     let (code, out) = jira(&home, &["me", "--profile=a b"]);
     assert_eq!(code, 1);
     assert!(out.contains("Invalid profile name"), "{out}");
+    // An unset variable in a script must not fall back to another site.
+    let (code, _) = jira(&home, &["me", "--profile="]);
+    assert_ne!(code, 0);
 
     // Removing needs a yes, and hands over to the default profile.
     let (_, out) = jira(&home, &["auth:remove", "two", "-n"]);

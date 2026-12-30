@@ -30,7 +30,7 @@ struct Cli {
     #[arg(long, global = true, hide = true)]
     no_ansi: bool,
     /// Saved login to use (default: $JIRA_PROFILE, else the one from auth:use)
-    #[arg(long, global = true, value_name = "NAME")]
+    #[arg(long, global = true, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     profile: Option<String>,
 }
 
@@ -1499,7 +1499,8 @@ fn build_jql(
     .flatten()
     .collect();
     if conditions.is_empty() {
-        "ORDER BY created DESC".into()
+        // Jira refuses a query without a restriction; this one matches every issue.
+        "project is not EMPTY ORDER BY created DESC".into()
     } else {
         format!("{} ORDER BY created DESC", conditions.join(" AND "))
     }
@@ -1851,7 +1852,7 @@ mod tests {
     fn builds_jql_from_filters() {
         assert_eq!(
             build_jql(None, None, None, None, None, None, None),
-            "ORDER BY created DESC"
+            "project is not EMPTY ORDER BY created DESC"
         );
         assert_eq!(
             build_jql(
