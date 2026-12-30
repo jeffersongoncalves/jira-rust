@@ -44,6 +44,36 @@ Coming from jira-cli? Run `composer global remove jeffersongoncalves/jira-cli` f
 
 ## Getting started
 
+Two ways in: a browser login that renews itself, or an API token that you replace when it expires (better for CI).
+
+### Browser login (OAuth)
+
+Create an app once in the [Atlassian developer console](https://developer.atlassian.com/console/myapps/) (**Create > OAuth 2.0 integration**):
+
+- **Authorization > OAuth 2.0 (3LO)**: callback URL `http://localhost:8977/callback`
+- **Permissions > Jira API**: add every scope below
+
+| Scope | Used by |
+|-------|---------|
+| `read:jira-work`, `write:jira-work` | issues, comments, worklogs, projects and releases |
+| `read:jira-user` | `me`, and `me` as an assignee |
+| `read:board-scope:jira-software`, `read:project:jira` | `board:list` |
+| `read:sprint:jira-software`, `write:sprint:jira-software` | `sprint:*` |
+| `write:epic:jira-software` | `epic:add`, `epic:remove` |
+
+Then log in with the client ID and secret from the app's **Settings**:
+
+```console
+jira auth:login                      # prompts for the client ID and secret, then opens the browser
+jira auth:login --server=https://your-domain.atlassian.net   # when you granted access to several sites
+```
+
+`jira` renews the access token on its own; the login only lapses after 90 days without use. Running `auth:login` again reuses the saved app. Port taken? Pass `--port=<port>` and use the same one in the callback URL. `--scopes` requests other scopes than the ones above, and `--no-browser` only prints the authorization URL.
+
+The browser login wins over a saved API token; `jira auth:save` switches back to the token and removes the login and its client ID and secret from the config file.
+
+### API token
+
 1. Create an API token at [id.atlassian.com/manage-profile/security/api-tokens](https://id.atlassian.com/manage-profile/security/api-tokens). It inherits your account's permissions.
 2. Save your credentials:
 
@@ -55,7 +85,7 @@ jira auth:show                       # masked token
 
 `--auth-type=bearer` sends the token as `Authorization: Bearer` (personal access tokens); the default `basic` sends email + API token. `--project` and `--board` store a default project key and board ID.
 
-Credentials are stored in `~/.jira-cli/config.json` (`HOME`, then `USERPROFILE`), the same file the PHP version used, with `0600` permissions on Linux and macOS.
+Credentials (API token or OAuth session) are stored unencrypted in `~/.jira-cli/config.json` (`HOME`, then `USERPROFILE`), the same file the PHP version used, with `0600` permissions on Linux and macOS.
 
 ## Commands
 

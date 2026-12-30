@@ -1,4 +1,5 @@
 mod jira;
+mod oauth;
 mod out;
 mod prompt;
 
@@ -47,6 +48,28 @@ enum Command {
     },
     /// Show Jira server information
     Serverinfo,
+    /// Log in through the browser with your own Atlassian OAuth 2.0 app
+    #[command(name = "auth:login")]
+    AuthLogin {
+        /// Client ID of the app (default: the saved one)
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Secret of the app (default: the saved one)
+        #[arg(long)]
+        client_secret: Option<String>,
+        /// Jira site to use when you granted access to several
+        #[arg(long)]
+        server: Option<String>,
+        /// Local port of the app's callback URL
+        #[arg(long, default_value_t = 8977)]
+        port: u16,
+        /// Scopes to request, space separated
+        #[arg(long, default_value = oauth::SCOPES)]
+        scopes: String,
+        /// Only print the authorization URL
+        #[arg(long)]
+        no_browser: bool,
+    },
     /// Save Jira Cloud credentials
     #[command(name = "auth:save")]
     AuthSave {
@@ -412,6 +435,21 @@ fn run(out: &Out, prompt: &Prompt, command: Command) -> Outcome {
             out.table(&["Field", "Value"], &rows);
             Ok(true)
         }
+        Command::AuthLogin {
+            client_id,
+            client_secret,
+            server,
+            port,
+            scopes,
+            no_browser,
+        } => auth_login(
+            out,
+            prompt,
+            [client_id, client_secret, server],
+            port,
+            &scopes,
+            no_browser,
+        ),
         Command::AuthSave {
             server,
             auth_type,
@@ -426,9 +464,22 @@ fn run(out: &Out, prompt: &Prompt, command: Command) -> Outcome {
         ),
         Command::AuthShow => {
             let Some(c) = Credentials::load() else {
-                out.error("No credentials found. Run \"jira auth:save\" first.");
+                out.error(
+                    "No credentials found. Run \"jira auth:login\" or \"jira auth:save\" first.",
+                );
                 return Ok(false);
             };
+            if let Some(session) = &c.oauth {
+                out.table(
+                    &["Key", "Value"],
+                    &[
+                        row(&["Server", &c.server]),
+                        row(&["Auth Type", "oauth"]),
+                        row(&["Client ID", &session.app.client_id]),
+                    ],
+                );
+                return Ok(true);
+            }
             let len = c.api_token.len();
             let masked = format!(
                 "{}{}",
@@ -1006,6 +1057,75 @@ fn expand_command(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
+fn auth_login(
+    out: &Out,
+    prompt: &Prompt,
+    options: [Option<String>; 3],
+    port: u16,
+    scopes: &str,
+    no_browser: bool,
+) -> Outcome {
+    let [client_id, client_secret, server] = options.map(|o| o.filter(|v| truthy(v)));
+    let (app, site) = jira::load_session().map(|s| (s.app, s.site)).unzip();
+    let client_id = or_prompt(
+        client_id.or_else(|| app.as_ref().map(|a| a.client_id.clone())),
+        || prompt.text("Client ID", true),
+    )?;
+    // A saved secret only belongs to its own app.
+    let saved_secret = app
+        .filter(|a| a.client_id == client_id)
+        .map(|a| a.client_secret);
+    let client_secret = or_prompt(client_secret.or(saved_secret), || prompt.password("Secret"))?;
+    let app = oauth::App {
+        client_id,
+        client_secret,
+    };
+    let (tokens, id) = app.login(scopes, port, |url| {
+        println!("\n  Callback URL: {}", oauth::callback_url(port));
+        println!("\n  Authorize jira in your browser:\n\n  {url}\n");
+        if !no_browser {
+            open_browser(url);
+        }
+    })?;
+
+    let mut sites = oauth::sites(&tokens)?;
+    let names: Vec<String> = sites.iter().map(|s| s.server.clone()).collect();
+    let wanted = match server {
+        Some(server) => server.trim_end_matches('/').to_string(),
+        None => match &names[..] {
+            [] => return Err("This login has no access to any Jira site.".into()),
+            [only] => only.clone(),
+            _ if !prompt.interactive => {
+                return Err(format!("Pick a site with --server: {}", names.join(", ")));
+            }
+            _ => {
+                let options: Vec<_> = names.iter().map(|n| (n.clone(), n.clone())).collect();
+                let saved = site.map(|s| s.server).filter(|s| names.contains(s));
+                prompt.select("Jira site", &options, saved.as_deref())?
+            }
+        },
+    };
+    let Some(index) = sites.iter().position(|s| s.server == wanted) else {
+        return Err(format!(
+            "This login has no access to {wanted}. Available: {}",
+            names.join(", ")
+        ));
+    };
+    let site = sites.swap_remove(index);
+    let session = oauth::Session {
+        app,
+        tokens,
+        site,
+        id,
+    };
+    jira::save_session(&session)?;
+    out.info(&format!(
+        "Logged in to {wanted}. Session saved to {}",
+        jira::config_path().display()
+    ));
+    Ok(true)
+}
+
 fn auth_save(out: &Out, prompt: &Prompt, options: [Option<String>; 6]) -> Outcome {
     let [server, auth_type, username, token, project, board] =
         options.map(|o| o.filter(|v| truthy(v)));
@@ -1049,6 +1169,7 @@ fn auth_save(out: &Out, prompt: &Prompt, options: [Option<String>; 6]) -> Outcom
         bearer: !basic,
         project: Some(project).filter(|p| truthy(p)),
         board_id: Some(board).filter(|b| truthy(b)).map(|b| php_int(&b)),
+        oauth: None,
     };
     let path = jira::config_path().display().to_string();
     credentials
@@ -1119,10 +1240,11 @@ fn open_browser(url: &str) {
             c
         }
     };
+    // Not waited for: xdg-open can stay in the foreground with the browser.
     let _ = command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .spawn();
 }
 
 fn issue_comment(

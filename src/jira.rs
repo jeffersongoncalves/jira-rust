@@ -1,12 +1,16 @@
 //! Jira Cloud REST client, the stored credentials and Atlassian Document
 //! Format (ADF) helpers.
 
+use crate::oauth::Session;
 use crate::{get, text};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
+use std::io::Write;
 use std::path::PathBuf;
 
 /// Message shown when a command needs credentials and none are saved.
-pub const NOT_AUTHENTICATED: &str = "Not authenticated. Run \"jira auth:save\" first.";
+pub const NOT_AUTHENTICATED: &str =
+    "Not authenticated. Run \"jira auth:login\" or \"jira auth:save\" first.";
 
 const REST_API: &str = "/rest/api/3/";
 const AGILE_API: &str = "/rest/agile/1.0/";
@@ -35,6 +39,51 @@ pub fn config_path() -> PathBuf {
     PathBuf::from(format!("{}{sep}.jira-cli{sep}config.json", home()))
 }
 
+fn read_config() -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(config_path()).ok()?).ok()
+}
+
+pub fn load_session() -> Option<Session> {
+    Session::from_json(read_config()?.get("oauth")?)
+}
+
+/// Save an `auth:login` session next to whatever else is in the file.
+pub fn save_session(session: &Session) -> Result<(), String> {
+    let mut data = match read_config() {
+        Some(Value::Object(data)) => data,
+        _ => Map::new(),
+    };
+    data.insert("oauth".into(), session.to_json());
+    write_config(&Value::Object(data))
+        .map_err(|e| format!("Could not write {}: {e}", config_path().display()))
+}
+
+fn write_config(data: &Value) -> std::io::Result<()> {
+    let path = config_path();
+    if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
+    }
+    // Write aside and rename: a token refresh may race with another jira reading the file.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // json_encode(JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), no trailing newline.
+    let result = options
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(crate::php_json_pretty(data).as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub struct Credentials {
     pub server: String,
     pub username: String,
@@ -42,29 +91,36 @@ pub struct Credentials {
     pub bearer: bool,
     pub project: Option<String>,
     pub board_id: Option<i64>,
+    /// An `auth:login` session, which wins over the API token.
+    pub oauth: Option<Session>,
 }
 
 impl Credentials {
     /// The saved credentials; None when the file is missing, malformed or
-    /// lacks the server, username or token.
+    /// lacks both a session and the server, username or token.
     pub fn load() -> Option<Self> {
-        let data: Value =
-            serde_json::from_str(&std::fs::read_to_string(config_path()).ok()?).ok()?;
+        let data = read_config()?;
         if !(data.is_object() || data.is_array()) {
             return None;
         }
         let field = |k: &str| get(&data, k).map(text);
+        let oauth = data.get("oauth").and_then(Session::from_json);
         let credentials = Self {
-            server: field("server").unwrap_or_default(),
+            server: match &oauth {
+                Some(session) => session.site.server.clone(),
+                None => field("server").unwrap_or_default(),
+            },
             username: field("username").unwrap_or_default(),
             api_token: field("api_token").unwrap_or_default(),
             bearer: field("auth_type").as_deref() == Some("bearer"),
             project: field("project"),
             board_id: field("board_id").map(|b| crate::php_int(&b)),
+            oauth,
         };
-        (!credentials.server.is_empty()
-            && !credentials.username.is_empty()
-            && !credentials.api_token.is_empty())
+        (credentials.oauth.is_some()
+            || (!credentials.server.is_empty()
+                && !credentials.username.is_empty()
+                && !credentials.api_token.is_empty()))
         .then_some(credentials)
     }
 
@@ -72,31 +128,16 @@ impl Credentials {
         if self.bearer { "bearer" } else { "basic" }
     }
 
+    /// Save the API token, replacing any `auth:login` session.
     pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
-        if let Some(dir) = path.parent().filter(|d| !d.is_dir()) {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            builder.create(dir)?;
-        }
-        let data = json!({
+        write_config(&json!({
             "server": self.server,
             "username": self.username,
             "api_token": self.api_token,
             "auth_type": self.auth_type(),
             "project": self.project,
             "board_id": self.board_id,
-        });
-        // json_encode(JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), no trailing newline.
-        std::fs::write(&path, crate::php_json_pretty(&data))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        }))
     }
 }
 
@@ -106,6 +147,10 @@ pub fn error_message(status: u16, body: &Value) -> String {
     if status == 401 || status == 403 {
         return format!("Authentication failed (HTTP {status}). Check your credentials.");
     }
+    error_details(body).unwrap_or_else(|| format!("HTTP {status}"))
+}
+
+fn error_details(body: &Value) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(Value::Array(messages)) = body.get("errorMessages") {
         parts.extend(messages.iter().map(text));
@@ -116,18 +161,25 @@ pub fn error_message(status: u16, body: &Value) -> String {
         _ => {}
     }
     if !parts.is_empty() {
-        return parts.join("; ");
+        return Some(parts.join("; "));
     }
     body.get("message")
         .and_then(Value::as_str)
         .filter(|m| !m.is_empty())
-        .map_or_else(|| format!("HTTP {status}"), str::to_string)
+        .map(str::to_string)
+}
+
+enum Auth {
+    /// A fixed Authorization header.
+    Header(String),
+    OAuth(Box<RefCell<Session>>),
 }
 
 pub struct Client {
-    base: String,
+    /// What the absolute API paths are appended to.
+    root: String,
     agent: ureq::Agent,
-    authorization: String,
+    auth: Auth,
 }
 
 type Query<'a> = [(&'a str, String)];
@@ -135,42 +187,47 @@ type Query<'a> = [(&'a str, String)];
 impl Client {
     pub fn new() -> Result<Self, String> {
         let credentials = Credentials::load().ok_or(NOT_AUTHENTICATED)?;
-        let authorization = if credentials.bearer {
-            format!("Bearer {}", credentials.api_token)
+        let (root, auth) = if let Some(session) = credentials.oauth {
+            (
+                session.api_root(),
+                Auth::OAuth(Box::new(RefCell::new(session))),
+            )
         } else {
-            let pair = format!("{}:{}", credentials.username, credentials.api_token);
-            format!("Basic {}", base64(pair.as_bytes()))
+            let header = if credentials.bearer {
+                format!("Bearer {}", credentials.api_token)
+            } else {
+                let pair = format!("{}:{}", credentials.username, credentials.api_token);
+                format!("Basic {}", base64(pair.as_bytes()))
+            };
+            (host_root(&credentials.server), Auth::Header(header))
         };
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .build();
         Ok(Self {
-            base: credentials.server.trim_end_matches('/').to_string(),
+            root,
             agent: config.into(),
-            authorization,
+            auth,
         })
     }
 
-    /// Every path is absolute (`/rest/...`), so like Guzzle it replaces any
-    /// path on the server URL.
-    fn url(&self, path: &str) -> String {
-        let base = &self.base;
-        let host_end = base
-            .find("://")
-            .and_then(|i| base[i + 3..].find('/').map(|j| i + 3 + j))
-            .unwrap_or(base.len());
-        format!("{}{path}", &base[..host_end])
+    /// Checked on every request, since a session can expire between two.
+    fn authorization(&self) -> Result<String, String> {
+        match &self.auth {
+            Auth::Header(header) => Ok(header.clone()),
+            Auth::OAuth(session) => Ok(format!("Bearer {}", session.borrow_mut().access_token()?)),
+        }
     }
 
     fn prepare<B>(
-        &self,
         request: ureq::RequestBuilder<B>,
+        authorization: &str,
         query: &Query,
     ) -> ureq::RequestBuilder<B> {
         request
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
-            .header("Authorization", &self.authorization)
+            .header("Authorization", authorization)
             .query_pairs(query.iter().map(|(k, v)| (*k, v.as_str())))
     }
 
@@ -181,13 +238,14 @@ impl Client {
         query: &Query,
         body: Option<&Value>,
     ) -> Result<Value, String> {
-        let url = self.url(path);
+        let url = format!("{}{path}", self.root);
+        let auth = self.authorization()?;
         let body = body.map(Value::to_string).unwrap_or_default();
         let response = match method {
-            "POST" => self.prepare(self.agent.post(&url), query).send(body),
-            "PUT" => self.prepare(self.agent.put(&url), query).send(body),
-            "DELETE" => self.prepare(self.agent.delete(&url), query).call(),
-            _ => self.prepare(self.agent.get(&url), query).call(),
+            "POST" => Self::prepare(self.agent.post(&url), &auth, query).send(body),
+            "PUT" => Self::prepare(self.agent.put(&url), &auth, query).send(body),
+            "DELETE" => Self::prepare(self.agent.delete(&url), &auth, query).call(),
+            _ => Self::prepare(self.agent.get(&url), &auth, query).call(),
         };
         let mut response = response.map_err(|e| format!("HTTP request failed: {e}"))?;
         let status = response.status().as_u16();
@@ -201,6 +259,9 @@ impl Client {
             Ok(v @ (Value::Object(_) | Value::Array(_))) => v,
             _ => Value::Object(Map::new()),
         };
+        if matches!(status, 401 | 403) && matches!(self.auth, Auth::OAuth(_)) {
+            return Err(oauth_error(status, &decoded));
+        }
         if status >= 400 {
             return Err(error_message(status, &decoded));
         }
@@ -222,6 +283,27 @@ impl Client {
     pub fn delete(&self, path: &str) -> Result<Value, String> {
         self.request("DELETE", path, &[], None)
     }
+}
+
+/// Scheme and host of the server URL. Every API path is absolute (`/rest/...`),
+/// so like Guzzle it replaces any path on the server URL.
+fn host_root(server: &str) -> String {
+    let host_end = server
+        .find("://")
+        .and_then(|i| server[i + 3..].find('/').map(|j| i + 3 + j))
+        .unwrap_or(server.len());
+    server[..host_end].to_string()
+}
+
+/// A missing scope and a dead session both come back as 401, so keep what
+/// Atlassian said.
+fn oauth_error(status: u16, body: &Value) -> String {
+    let said = error_details(body)
+        .map(|m| format!(": {m}"))
+        .unwrap_or_default();
+    format!(
+        "Jira refused the request (HTTP {status}{said}). Check the app's permissions and yours, then run \"jira auth:login\" again."
+    )
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -398,6 +480,13 @@ mod tests {
             "a; b"
         );
         assert_eq!(error_message(500, &json!({"message": "m"})), "m");
+        assert!(
+            oauth_error(
+                403,
+                &json!({"errorMessages": ["No permission"], "errors": {}})
+            )
+            .contains("(HTTP 403: No permission)")
+        );
         assert_eq!(error_message(404, &json!({})), "HTTP 404");
         assert_eq!(
             error_message(401, &json!({})),
